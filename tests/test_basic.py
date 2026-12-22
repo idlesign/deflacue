@@ -1,16 +1,14 @@
 import logging
-import re
 from collections import deque
 from pathlib import Path
 from shutil import copy, copytree
+from subprocess import CompletedProcess
+from unittest.mock import Mock
 
 import pytest
 
 from deflacue.deflacue import CueParser, Deflacue, sanitize_name
 from deflacue.exceptions import ParserError
-
-RE_TARGET = re.compile(r'"([^"]+)"\s+trim')
-
 
 class TestParser:
 
@@ -67,29 +65,23 @@ class TestParser:
         assert track.file.path == Path('02. Сторона В.flac')
 
 
+class SoxMock:
+
+    def __init__(self) -> None:
+        self.commands: list[list[str]] = []
+        self.results: deque[int] = deque()
+
+    def __call__(self, command: list[str], *, stdout: int, shell: bool = False) -> CompletedProcess:
+        assert not shell
+        assert isinstance(command, list)
+        self.commands.append(command)
+        return CompletedProcess(command, self.results.popleft() if self.results else 0)
+
 @pytest.fixture
-def sox_mock(monkeypatch):
-
-    class SoxMock:
-
-        def __init__(self):
-            self.commands = []
-            self.results = deque()
-
-        def process_command(self, command, **kwargs):
-            logging.getLogger('deflacue').debug('Executing shell command: %s', command)
-            self.commands.append(command)
-
-            if self.results:
-                return self.results.popleft()
-
-            return 0
-
+def sox_mock(monkeypatch: pytest.MonkeyPatch) -> SoxMock:
     mock = SoxMock()
-    monkeypatch.setattr('deflacue.deflacue.Deflacue._process_command', mock.process_command)
-
+    monkeypatch.setattr("deflacue.deflacue.run", mock)
     return mock
-
 
 class TestDeflacue:
 
@@ -108,7 +100,7 @@ class TestDeflacue:
 
         available = deflacue.sox_check_is_available()
         assert available
-        assert len(commands) == 1
+        assert commands == [["sox", "-h"]]
 
         deflacue.do(recursive=True)
         assert len(commands) == 6
@@ -117,7 +109,41 @@ class TestDeflacue:
         caplog_text = caplog.text
         assert 'Extracting `5 - 05. История болезни.flac`' in caplog_text
         assert 'Еще Не Вечер.flac` is not found.' in caplog_text
-        assert '--add-comment="TRACKNUMBER=4"' in caplog_text
+        assert (
+            "Extraction information:\n"
+            "      Source file: 02. Сторона В.flac\n"
+            "      Start position: 5426064 samples\n"
+            "      End position: 11205516 samples\n"
+            "      Length: 5779452s sample(s)"
+        ) in caplog.messages
+        assert "--add-comment=TRACKNUMBER=4" in commands[4]
+        assert commands[4][-3:] == ["trim", "5426064s", "5779452s"]
+        assert commands[5][-2:] == ["trim", "11205516s"]
+
+    def test_literal_cue_arguments(self, tmp_path: Path, sox_mock: SoxMock) -> None:
+        source = tmp_path / "Disc 1.flac"
+        source.touch()
+        title = "Side \"A\" & $(bonus) mix"
+        (tmp_path / "album.cue").write_text(
+            f"FILE \"{source.name}\" WAVE\n"
+            "  TRACK 01 AUDIO\n"
+            f"    TITLE \"{title}\"\n"
+            "    INDEX 01 00:00:00\n",
+            encoding="utf-8",
+        )
+
+        Deflacue(tmp_path, use_bundle_path=False).do()
+
+        command, = sox_mock.commands
+        target = tmp_path / "deflacue" / f"1 - {sanitize_name(title)}.flac"
+        assert command[:4] == ["sox", "-V1", f"{source}", "--comment="]
+        assert f"--add-comment=TITLE={title}" in command
+        assert command[-3:] == [f"{target}", "trim", "0s"]
+
+    def test_sox_unavailable(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("deflacue.deflacue.run", Mock(side_effect=FileNotFoundError("sox")))
+
+        assert not Deflacue(tmp_path).sox_check_is_available()
 
     def test_delete_source(self, datafix_dir, sox_mock, tmp_path, caplog):
 
@@ -178,6 +204,7 @@ class TestDeflacue:
         deflacue.set_dry_run()
         deflacue.do()
 
+        assert not sox_mock.commands
         assert (work_dir / "vys2.cue").exists()
         assert (work_dir / "01. Сторона А.flac").exists()
 
@@ -192,9 +219,7 @@ class TestDeflacue:
         )
         deflacue.do()
 
-        # sox is mocked, so we check the target paths it was called with:
-        # files should land right in the target directory, without the Artist/Album structure.
-        targets = [RE_TARGET.search(command).group(1) for command in sox_mock.commands if "trim" in command]
+        targets = [command[command.index("trim") - 1] for command in sox_mock.commands]
 
         assert targets
         assert all(Path(target).parent == dest for target in targets)

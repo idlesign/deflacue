@@ -13,7 +13,7 @@ import re
 import sys
 from collections import defaultdict
 from pathlib import Path
-from subprocess import Popen, PIPE
+from subprocess import DEVNULL, run
 from typing import List, Dict, Union
 
 from .exceptions import DeflacueError
@@ -70,7 +70,7 @@ class Deflacue:
     `deflacue` directory under each source directory.
 
     """
-    _dry_run = False  # Some lengthy shell command won't be executed on dry run.
+    _dry_run = False
     _target_default = 'deflacue'
 
     def __init__(
@@ -124,25 +124,20 @@ class Deflacue:
             self.path_target = Path(dest_path).absolute()
             os.chdir(src)
 
-    def _process_command(
-        self,
-        command: str,
-        *,
-        stdout=None,
-        suppress_dry_run: bool = False
-    ) -> int:
-        """Executes shell command with subprocess.Popen.
-        Returns status code.
+    def _run_sox(self, args: list[str], *, suppress_dry_run: bool = False) -> bool:
+        """Run SoX directly so that cue values are never interpreted by a shell."""
 
-        """
-        LOGGER.debug('Executing shell command: %s', command)
+        if self._dry_run and not suppress_dry_run:
+            return True
 
-        if not self._dry_run or suppress_dry_run:
-            prc = Popen(command, shell=True, stdout=stdout)
-            prc.communicate()
-            return prc.returncode
+        try:
+            result = run(["sox", *args], stdout=DEVNULL)
 
-        return 0
+        except OSError as error:
+            LOGGER.error("Could not run SoX: %s", error)
+            return False
+
+        return result.returncode == 0
 
     @classmethod
     def _configure_logging(cls, verbosity_lvl: int = logging.INFO):
@@ -211,8 +206,7 @@ class Deflacue:
 
     def sox_check_is_available(self) -> bool:
         """Checks whether SoX is available."""
-        result = self._process_command('sox -h', stdout=PIPE, suppress_dry_run=True)
-        return result == 0
+        return self._run_sox(["-h"], suppress_dry_run=True)
 
     def sox_extract_audio(
         self,
@@ -240,34 +234,33 @@ class Deflacue:
         """
         LOGGER.info('  Extracting `%s` ...', target_file.name)
 
-        chunk_length_samples = ''
+        # Absolute paths keep SoX from interpreting file names as options.
+        args = ["-V1", f"{Path(source_file).absolute()}", "--comment="]
+
+        if metadata:
+
+            for key, tag in reversed(COMMENTS_CUE_TO_VORBIS.items()):
+
+                if value := metadata.get(key):
+                    args.append(f"--add-comment={tag}={value}")
+
+        args.extend([f"{target_file.absolute()}", "trim", f"{pos_start_samples}s"])
+        chunk_length_samples = ""
+
         if pos_end_samples:
-            chunk_length_samples = f'{pos_end_samples - pos_start_samples}s'
-
-        add_comment = ''
-        if metadata is not None:
-            LOGGER.debug('Metadata: %s\n', metadata)
-
-            for key, val in COMMENTS_CUE_TO_VORBIS.items():
-                val_meta = metadata.get(key)
-                if val_meta:
-                    add_comment = f'--add-comment="{val}={val_meta}" {add_comment}'
+            chunk_length_samples = f"{pos_end_samples - pos_start_samples}s"
+            args.append(chunk_length_samples)
 
         LOGGER.debug(
-            'Extraction information:\n'
-            '      Source file: %s\n'
-            '      Start position: %s samples\n'
-            '      End position: %s samples\n'
-            '      Length: %s sample(s)',
-            source_file, pos_start_samples, pos_end_samples, chunk_length_samples)
-
-        command = (
-            f'sox -V1 "{source_file}" '
-            f'--comment="" {add_comment} "{target_file}" '
-            f'trim {pos_start_samples}s {chunk_length_samples}'
+            "Extraction information:\n"
+            "      Source file: %s\n"
+            "      Start position: %s samples\n"
+            "      End position: %s samples\n"
+            "      Length: %s sample(s)",
+            source_file, pos_start_samples, pos_end_samples, chunk_length_samples,
         )
 
-        return self._process_command(command, stdout=PIPE) == 0
+        return self._run_sox(args)
 
     def process_cue(self, *, cue_file: Path, target_path: Path):
         """Parses .cue file, extracts separate tracks.

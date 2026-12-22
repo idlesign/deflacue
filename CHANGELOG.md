@@ -1,5 +1,8 @@
 # deflacue changelog
 
+### Unreleased
+* ** Prevent shell command injection from cue sheets by running SoX directly (fixes #8).
+
 ### v2.1.0 [2026-11-14]
 * ++ Added delete_source option (--delete-source CLI flag) to remove source audio and .cue files after successful extraction (close #7).
 * ++ Added use_bundle_path option (--no-bundle-path CLI flag) to write output files directly to the target path, without the Artist/Album directory structure (close #6).
