@@ -1,6 +1,6 @@
 # deflacue changelog
 
-### Unreleased
+### v2.1.1 [2026-12-22]
 * ** Prevent shell command injection from cue sheets by running SoX directly (fixes #8).
 
 ### v2.1.0 [2026-11-14]
